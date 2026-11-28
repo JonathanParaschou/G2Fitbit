@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+ios/*.xcodeproj/xcuserdata/
+ios/DerivedData/
+*.xcuserstate
+.DS_Store
+node_modules/
+.tools/
+/AirHUD-source.zip

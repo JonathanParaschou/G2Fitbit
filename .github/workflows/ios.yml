@@ -1,0 +1,17 @@
+name: iOS checks
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test sensor parser and workout calculations
+        run: swift test
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate iPhone project
+        working-directory: ios
+        run: xcodegen generate
+      - name: Compile app for iOS Simulator
+        working-directory: ios
+        run: xcodebuild -project AirHUD.xcodeproj -scheme AirHUD -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build

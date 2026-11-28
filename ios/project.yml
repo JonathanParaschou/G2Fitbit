@@ -1,0 +1,52 @@
+name: AirHUD
+options:
+  bundleIdPrefix: dev.airhud
+  deploymentTarget:
+    iOS: '17.0'
+  createIntermediateGroups: true
+packages:
+  AirHUDCore:
+    path: ..
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    MARKETING_VERSION: '0.1.0'
+    CURRENT_PROJECT_VERSION: '1'
+    TARGETED_DEVICE_FAMILY: '1'
+    CODE_SIGN_STYLE: Automatic
+targets:
+  AirHUD:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Vendor/OpenEvenSDK
+    dependencies:
+      - package: AirHUDCore
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Air HUD
+        CFBundleShortVersionString: '$(MARKETING_VERSION)'
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - bluetooth-central
+          - location
+        NSBluetoothAlwaysUsageDescription: Air HUD reads your Fitbit Air heart rate and displays workout stats on your Even G2 glasses.
+        NSLocationWhenInUseUsageDescription: Air HUD uses your iPhone GPS during outdoor workouts to calculate pace and distance.
+        NSMotionUsageDescription: Air HUD counts steps from your iPhone during workouts.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.airhud.ios
+        TARGETED_DEVICE_FAMILY: '1'
+        GENERATE_INFOPLIST_FILE: false
+schemes:
+  AirHUD:
+    build:
+      targets:
+        AirHUD: all
+    run:
+      config: Debug
