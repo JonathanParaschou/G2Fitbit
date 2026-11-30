@@ -3,10 +3,13 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 77;
+	objectVersion = 63;
 	objects = {
 
 /* Begin PBXBuildFile section */
+		3AC304330D124AE99A456F22 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3AC304330D124AE99A456F23 /* Assets.xcassets */; };
+		7092B9A2B19B4208A9C5FE01 /* SpotifyNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7092B9A2B19B4208A9C5FE02 /* SpotifyNowPlaying.swift */; };
+		7092B9A2B19B4208A9C5FE03 /* SpotifyLogoWhite.png in Resources */ = {isa = PBXBuildFile; fileRef = 7092B9A2B19B4208A9C5FE04 /* SpotifyLogoWhite.png */; };
 		03248FA0877D4187E7E05E3B /* WorkoutStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCCC6663D8E9961286E99ECF /* WorkoutStore.swift */; };
 		0491B65C5E7778AF339E53D9 /* G2Frame.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46D3B664A153C397DCEB1A7E /* G2Frame.swift */; };
 		05C679055CE7CFEC2FB3679E /* UPSTREAM_README.md in Resources */ = {isa = PBXBuildFile; fileRef = 011E998AB76ABBF2F2494517 /* UPSTREAM_README.md */; };
@@ -24,9 +27,12 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		3AC304330D124AE99A456F23 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		7092B9A2B19B4208A9C5FE02 /* SpotifyNowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotifyNowPlaying.swift; sourceTree = "<group>"; };
+		7092B9A2B19B4208A9C5FE04 /* SpotifyLogoWhite.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = SpotifyLogoWhite.png; sourceTree = "<group>"; };
 		011E998AB76ABBF2F2494517 /* UPSTREAM_README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = UPSTREAM_README.md; sourceTree = "<group>"; };
 		029CE80FA4AF11EE68B5B71F /* G2Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = G2Protocol.swift; sourceTree = "<group>"; };
-		092A82676B1943C49A5B4BE8 /* AirHUD.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AirHUD.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		092A82676B1943C49A5B4BE8 /* AirHUD.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AirHUD.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		450561B805365D1F89E61C34 /* OpenEvenSDK-NOTICE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "OpenEvenSDK-NOTICE.txt"; sourceTree = "<group>"; };
 		46D3B664A153C397DCEB1A7E /* G2Frame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = G2Frame.swift; sourceTree = "<group>"; };
 		4AD3F4E53D98C08D391C1987 /* G2Connection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = G2Connection.swift; sourceTree = "<group>"; };
@@ -88,7 +94,9 @@
 		A5C0F90A4D18590BB69CCEAF /* Resources */ = {
 			isa = PBXGroup;
 			children = (
+				3AC304330D124AE99A456F23 /* Assets.xcassets */,
 				450561B805365D1F89E61C34 /* OpenEvenSDK-NOTICE.txt */,
+				7092B9A2B19B4208A9C5FE04 /* SpotifyLogoWhite.png */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -107,6 +115,7 @@
 				F2805C5D55EFF25D047DA57E /* AirHUDApp.swift */,
 				820B13384B34148F87079214 /* DashboardView.swift */,
 				9B6928133D2357B1E0E8FE56 /* HeartRateCentral.swift */,
+				7092B9A2B19B4208A9C5FE02 /* SpotifyNowPlaying.swift */,
 				CF9BEFED1FDEECD1BCDFFDF5 /* WorkoutSensors.swift */,
 				DCCC6663D8E9961286E99ECF /* WorkoutStore.swift */,
 				A5C0F90A4D18590BB69CCEAF /* Resources */,
@@ -172,7 +181,6 @@
 			packageReferences = (
 				D2E348ABCDA9F9724DE6DB00 /* XCLocalSwiftPackageReference ".." */,
 			);
-			preferredProjectObjectVersion = 77;
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -187,6 +195,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				A4BC5672FB89B4FCCA79F8B3 /* OpenEvenSDK-NOTICE.txt in Resources */,
+				3AC304330D124AE99A456F22 /* Assets.xcassets in Resources */,
+				7092B9A2B19B4208A9C5FE03 /* SpotifyLogoWhite.png in Resources */,
 				F838DC330F6862AC57510364 /* PROTOCOL.md in Resources */,
 				05C679055CE7CFEC2FB3679E /* UPSTREAM_README.md in Resources */,
 			);
@@ -207,6 +217,7 @@
 				0491B65C5E7778AF339E53D9 /* G2Frame.swift in Sources */,
 				B933B9E6A165B493D865DA0D /* G2Protocol.swift in Sources */,
 				B8AAB4362160169A7433E363 /* HeartRateCentral.swift in Sources */,
+				7092B9A2B19B4208A9C5FE01 /* SpotifyNowPlaying.swift in Sources */,
 				BC74FCC6FB214B06264EA897 /* WorkoutSensors.swift in Sources */,
 				03248FA0877D4187E7E05E3B /* WorkoutStore.swift in Sources */,
 			);
@@ -218,8 +229,12 @@
 		88C95D0ED8F5A55A075B148C /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				AIRHUD_DISPLAY_NAME = "Air HUD";
+				"AIRHUD_DISPLAY_NAME[sdk=iphoneos*]" = "Air HUD Dev";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = AirHUD.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = V7AWCV3Z4F;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -227,6 +242,7 @@
 					"@executable_path/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.airhud.ios;
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = "dev.airhud.ios.$(DEVELOPMENT_TEAM:lower)";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -362,8 +378,11 @@
 		C280A8E99197B25F0E5C8C27 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				AIRHUD_DISPLAY_NAME = "Air HUD";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = AirHUD.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = V7AWCV3Z4F;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -371,6 +390,7 @@
 					"@executable_path/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.airhud.ios;
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = "dev.airhud.ios.$(DEVELOPMENT_TEAM:lower)";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};

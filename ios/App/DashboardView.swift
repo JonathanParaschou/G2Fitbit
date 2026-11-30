@@ -8,49 +8,64 @@ private let panel = Color(red: 0.08, green: 0.10, blue: 0.09)
 @MainActor
 struct DashboardView: View {
     @ObservedObject var store: WorkoutStore
-    @State private var connections = false
+    @ObservedObject var spotify: SpotifyNowPlaying
+    private enum Tab: Hashable { case workout, devices, history, settings }
+    @State private var tab = Tab.workout
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        HStack {
-                            Label(store.demo ? "DEMO DATA" : store.fresh ? "LIVE SENSOR" : "AWAITING SENSOR", systemImage: "waveform.path")
-                                .font(.caption.bold()).tracking(1.5).foregroundStyle(lime)
-                            Spacer()
-                            Button { connections = true } label: { Image(systemName: "antenna.radiowaves.left.and.right").font(.title3) }
-                                .accessibilityLabel("Connect Fitbit and G2")
-                        }
+                        Label(store.fresh ? "LIVE SENSOR" : "AWAITING SENSOR", systemImage: "waveform.path")
+                            .font(.caption.bold()).tracking(1.5).foregroundStyle(lime)
                         if let error = store.storageError { notice(error, icon: "externaldrive.badge.exclamationmark") }
                         if store.recoveredWorkout { notice("Workout recovered and paused. Resume when you're ready.", icon: "arrow.counterclockwise") }
                         heartCard
                         HStack(spacing: 12) {
-                            metric("TIME", value: HUDFormatter.duration(store.elapsed), unit: store.session?.state == .paused ? "paused" : "active", icon: "timer")
-                            metric("DISTANCE", value: store.distance, unit: store.distanceUnit, icon: "location")
+                            metric("TIME", value: HUDFormatter.duration(store.active ? store.elapsed : 0),
+                                   unit: store.session?.state == .paused ? "paused" : "active", icon: "timer")
+                            stepsCard
                         }
-                        HStack(spacing: 12) {
-                            metric("AVG PACE", value: store.averagePace, unit: "/\(store.distanceUnit)", icon: "figure.run")
-                            metric("PHONE STEPS", value: String(store.session?.phoneSteps ?? 0), unit: "iPhone", icon: "shoeprints.fill")
+                        if store.active && store.usingOutdoorGPS {
+                            HStack(spacing: 12) {
+                                metric("DISTANCE", value: store.distance, unit: store.distanceUnit, icon: "location")
+                                metric("AVG PACE", value: store.averagePace, unit: "/\(store.distanceUnit)", icon: "figure.run")
+                            }
+                        }
+                        if store.displayedStepSource == .fitbit && !store.fitbitStepAccessRequested {
+                            Button("Enable Fitbit steps") { Task { await store.enableFitbitSteps() } }
+                                .font(.subheadline)
+                        }
+                        if !store.active {
+                            Picker("Workout mode", selection: $store.outdoor) {
+                                Text("Treadmill").tag(false)
+                                Text("Outdoor").tag(true)
+                            }.pickerStyle(.segmented)
+                            if !store.outdoor {
+                                Text("Treadmill steps update when Fitbit syncs.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         controls
-                        if !store.demo && !store.heartRate.connected {
-                            Button("Connect a heart-rate sensor") { connections = true }.buttonStyle(.bordered)
-                            if !store.active { Button("Try demo mode") { store.setDemo(true) }.font(.subheadline) }
+                        if !store.heartRate.hasSelectedSensor {
+                            Button("Connect a heart-rate sensor") { tab = .devices }.buttonStyle(.bordered)
                         }
-                        glassesPreview
+                        SpotifyPlayingCard(spotify: spotify)
                     }
                     .padding(20)
                 }
                 .background(Color.black)
                 .navigationTitle("Air HUD")
                 .toolbar { ToolbarItem(placement: .topBarTrailing) { Text("G2 + AIR").font(.caption2.monospaced()).foregroundStyle(.secondary) } }
-            }.tabItem { Label("Workout", systemImage: "waveform.path.ecg") }
-            HistoryView(store: store).tabItem { Label("History", systemImage: "clock.arrow.circlepath") }
-            SettingsView(store: store).tabItem { Label("Settings", systemImage: "slider.horizontal.3") }
+            }.tabItem { Label("Workout", systemImage: "waveform.path.ecg") }.tag(Tab.workout)
+            DevicesView(heart: store.heartRate, glasses: store.glasses, showHUD: store.showHUD)
+                .tabItem { Label("Devices", systemImage: "dot.radiowaves.left.and.right") }.tag(Tab.devices)
+            HistoryView(store: store).tabItem { Label("History", systemImage: "clock.arrow.circlepath") }.tag(Tab.history)
+            SettingsView(store: store, spotify: spotify)
+                .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(Tab.settings)
         }
         .tint(lime)
-        .sheet(isPresented: $connections) { ConnectionsView(heart: store.heartRate, glasses: store.glasses, demo: store.demo) }
     }
     private var heartCard: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -65,6 +80,11 @@ struct DashboardView: View {
                 Text(store.fresh ? store.bpm.map(String.init) ?? "--" : "--")
                     .font(.system(size: 88, weight: .medium, design: .rounded)).monospacedDigit().contentTransition(.numericText())
                 Text("BPM").font(.caption.bold()).foregroundStyle(.secondary)
+            }
+            if !store.fresh && store.heartRate.hasSelectedSensor {
+                Button(store.heartRate.status) { tab = .devices }
+                    .font(.caption)
+                    .foregroundStyle(store.heartRate.needsRetry ? Color.orange : Color.secondary)
             }
             Chart(store.samples) { sample in
                 LineMark(x: .value("Time", sample.time), y: .value("Heart rate", sample.bpm))
@@ -90,6 +110,14 @@ struct DashboardView: View {
             Text(unit).font(.caption).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(18).background(panel, in: RoundedRectangle(cornerRadius: 20))
     }
+    private var stepsCard: some View {
+        let dailySteps = store.displayedStepSource == .fitbit && !store.activeTreadmill ? store.fitbitToday : nil
+        let workoutSteps = store.active ? store.session?.steps : nil
+        let showsToday = workoutSteps == nil && dailySteps != nil
+        let count = workoutSteps ?? dailySteps
+        return metric(showsToday ? "STEPS TODAY" : "STEPS", value: count.map(String.init) ?? "—",
+                      unit: store.displayedStepSource.label, icon: "shoeprints.fill")
+    }
     private var controls: some View {
         HStack(spacing: 12) {
             if store.active {
@@ -97,24 +125,10 @@ struct DashboardView: View {
                     .buttonStyle(.borderedProminent).frame(maxWidth: .infinity)
                 Button("Finish", role: .destructive) { store.finish() }.buttonStyle(.bordered)
             } else {
-                Button(store.demo ? "Start demo workout" : "Start workout") { store.start() }
+                Button("Start monitoring") { store.start() }
                     .buttonStyle(.borderedProminent).frame(maxWidth: .infinity)
             }
         }.controlSize(.large)
-    }
-    private var glassesPreview: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("G2 DISPLAY", systemImage: "eyeglasses").font(.caption.bold()).tracking(1)
-                Spacer()
-                Button(store.page.rawValue) { store.togglePage() }.font(.caption)
-            }
-            Text(store.hudText).font(.system(size: 13, weight: .medium, design: .monospaced))
-                .foregroundStyle(lime).frame(maxWidth: .infinity, alignment: .leading)
-                .padding(18).background(lime.opacity(0.04), in: RoundedRectangle(cornerRadius: 16))
-            G2DisplayStatus(glasses: store.glasses)
-            Button("Show on glasses") { store.showHUD() }.font(.caption)
-        }.padding(18).background(panel, in: RoundedRectangle(cornerRadius: 22))
     }
     private func notice(_ text: String, icon: String) -> some View {
         Label(text, systemImage: icon).font(.caption).foregroundStyle(.orange).padding(12)
@@ -122,60 +136,71 @@ struct DashboardView: View {
 }
 
 @MainActor
-private struct G2DisplayStatus: View {
-    @ObservedObject var glasses: G2Connection
-    private var message: String {
-        if let error = glasses.lastDisplayError { return error }
-        guard glasses.status == .ready else { return "Preview only · connect your G2" }
-        if let updated = glasses.lastDisplayUpdate {
-            return "Display acknowledged · " + updated.formatted(date: .omitted, time: .standard)
-        }
-        return "Connected · waiting for display acknowledgement"
-    }
-    var body: some View {
-        Text(message)
-            .font(.caption2).foregroundStyle(glasses.lastDisplayError == nil ? Color.secondary : Color.orange)
-    }
-}
-
-@MainActor
-private struct ConnectionsView: View {
+private struct DevicesView: View {
     @ObservedObject var heart: HeartRateCentral
     @ObservedObject var glasses: G2Connection
-    let demo: Bool
-    @Environment(\.dismiss) private var dismiss
+    let showHUD: () -> Void
     var body: some View {
         NavigationStack {
             Form {
-                Section("Fitbit Air / Bluetooth heart-rate sensor") {
-                    Text(heart.status)
-                    Text("In Google Health: Connections → Fitbit Air → Share heart rate → Get started.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if demo { Text("Exit demo mode in Settings to pair a real sensor.").foregroundStyle(.orange) }
-                    if heart.connected {
-                        Button("Disconnect \(heart.selectedName)") { heart.disconnect() }
+                Section {
+                    LabeledContent("Status", value: heart.status)
+                    if !heart.connected || heart.needsRetry {
+                        Text("Enable Share heart rate for your Fitbit Air in Google Health.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if heart.hasSelectedSensor {
+                        if heart.needsRetry {
+                            Button("Retry sensor") { heart.retrySensor() }
+                        }
+                        Button("Find another sensor") { heart.rescan() }
+                        Button("Disconnect \(heart.selectedName)", role: .destructive) { heart.disconnect() }
                     } else {
+                        if heart.hasSavedSensor && !heart.scanning {
+                            Button("Reconnect saved sensor") { heart.reconnectSavedSensor() }
+                        }
                         Button(heart.scanning ? "Stop searching" : "Find sensors") { heart.scanning ? heart.stopScan() : heart.scan() }
-                            .disabled(demo)
+                        ForEach(heart.devices) { device in
+                            Button { heart.connect(device) } label: {
+                                HStack {
+                                    Text(device.name)
+                                    Spacer()
+                                    Text(device.rssi.map { "\($0) dBm" } ?? "Connected to iPhone")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                     }
-                    ForEach(heart.devices) { device in
-                        Button { heart.connect(device) } label: {
-                            HStack { Text(device.name); Spacer(); Text(device.rssi == 0 ? "Available" : "\(device.rssi) dBm").font(.caption).foregroundStyle(.secondary) }
-                        }.disabled(demo)
-                    }
+                } header: {
+                    Label("Fitbit Air", systemImage: "heart.fill")
+                } footer: {
+                    Text(heart.hasSelectedSensor ? "Automatically reconnects to your saved sensor." : "Select a sensor once to reconnect automatically.")
                 }
-                Section("Even G2") {
-                    Text(glasses.status.rawValue.capitalized)
+                Section {
+                    LabeledContent("Status", value: glasses.status == .ready ? "Connected" : glasses.status.rawValue.capitalized)
                     if !glasses.detail.isEmpty { Text(glasses.detail).font(.caption).foregroundStyle(.secondary) }
-                    Button(glasses.status == .disconnected || glasses.status == .error ? "Connect G2" : "Disconnect G2") {
-                        if glasses.status == .disconnected || glasses.status == .error { glasses.connect() } else { glasses.disconnect() }
+                    if glasses.status == .disconnected || glasses.status == .error {
+                        Button(glasses.hasSavedPair ? "Reconnect G2" : "Connect G2") { glasses.connect() }
+                        if glasses.hasSavedPair {
+                            Button("Find another pair") { glasses.findAnotherPair() }
+                        }
                     }
-                    Text("Uses an experimental community Bluetooth connection. If pairing fails, close the Even app and retry. Demo readings can also be sent to the glasses.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if glasses.status == .ready {
+                        if let error = glasses.lastDisplayError {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        }
+                        Button(glasses.lastDisplayError == nil ? "Show HUD" : "Retry HUD", action: showHUD)
+                    }
+                    if glasses.autoConnectEnabled {
+                        Button("Disconnect G2", role: .destructive) { glasses.disconnect() }
+                    }
+                } header: {
+                    Label("Even G2", systemImage: "eyeglasses")
+                } footer: {
+                    Text(glasses.hasSavedPair ? "Automatically reconnects to your saved G2 when enabled." : "Wake your glasses and connect them in the Even app before first setup.")
                 }
             }
-            .navigationTitle("Connections")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .navigationTitle("Devices")
         }.tint(lime)
     }
 }
@@ -183,36 +208,184 @@ private struct ConnectionsView: View {
 @MainActor
 private struct HistoryView: View {
     @ObservedObject var store: WorkoutStore
+    @State private var addingWorkout = false
+    @State private var showingDelete = false
+    @State private var pendingDelete: [WorkoutHistoryEntry] = []
+
     var body: some View {
+        let entries = store.historyEntries
         NavigationStack {
             List {
-                if store.history.isEmpty {
-                    ContentUnavailableView("Your next workout starts here", systemImage: "figure.run", description: Text("Finished workouts are stored on this iPhone."))
+                Section {
+                    if store.syncingHistory {
+                        ProgressView("Reading Google Health workouts")
+                    } else if !store.fitbitWorkoutAccessRequested {
+                        Button("Connect Google Health") { Task { await store.enableFitbitHistory() } }
+                    } else {
+                        Button("Refresh Google Health workouts") { Task { await store.refreshFitbitHistory() } }
+                    }
+                    if let error = store.historySyncError {
+                        Text(error).font(.caption).foregroundStyle(.orange)
+                    }
+                } footer: {
+                    Text("Allow Google Health to write Exercise and Air HUD to read Workouts in Apple Health.")
                 }
-                ForEach(store.history) { session in
+
+                if let error = store.storageError { Text(error).foregroundStyle(.orange) }
+                if entries.isEmpty {
+                    ContentUnavailableView("No workouts yet", systemImage: "figure.run",
+                                           description: Text("Import from Google Health or add a workout manually."))
+                }
+                ForEach(entries) { entry in
                     NavigationLink {
-                        Form {
-                            LabeledContent("Duration", value: HUDFormatter.duration(session.activeSeconds))
-                            LabeledContent("Average HR", value: session.averageHeartRate.map { "\($0) BPM" } ?? "--")
-                            LabeledContent("Maximum HR", value: session.peakHeartRate.map { "\($0) BPM" } ?? "--")
-                            LabeledContent("Distance", value: String(format: "%.2f km", session.distanceMeters / 1000))
-                            LabeledContent("Phone steps", value: String(session.phoneSteps))
-                            Section("Time in zone · measured intervals only") {
-                                ForEach(HeartRateZone.allCases, id: \.rawValue) { zone in
-                                    LabeledContent(zone.label, value: HUDFormatter.duration(session.zoneSeconds[zone.rawValue]))
-                                }
-                            }
-                            if session.isDemo { Text("Simulated workout · demo data").foregroundStyle(lime) }
-                        }.navigationTitle("Workout")
+                        WorkoutHistoryDetail(store: store, id: entry.id)
                     } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(session.startedAt, format: .dateTime.month().day().hour().minute()).font(.headline)
-                            Text("\(session.isDemo ? "DEMO · " : "")\(HUDFormatter.duration(session.activeSeconds)) · AVG \(session.averageHeartRate.map(String.init) ?? "--") BPM")
-                                .font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }.padding(.vertical, 6)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(entry.title).font(.headline).foregroundStyle(.primary)
+                            Text(entry.startedAt, format: .dateTime.year().month().day().hour().minute())
+                            Text("\(HUDFormatter.duration(entry.activeSeconds)) · \(source(for: entry))")
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
                     }
                 }
-            }.navigationTitle("History")
+                .onDelete { offsets in
+                    pendingDelete = offsets.map { entries[$0] }
+                    showingDelete = true
+                }
+            }
+            .navigationTitle("History")
+            .toolbar {
+                if !entries.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) { EditButton() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { addingWorkout = true } label: { Image(systemName: "plus") }
+                        .accessibilityLabel("Add workout")
+                }
+            }
+            .sheet(isPresented: $addingWorkout) { ManualWorkoutView(store: store) }
+            .alert(pendingDelete.count == 1 ? "Delete workout?" : "Delete workouts?", isPresented: $showingDelete) {
+                Button("Cancel", role: .cancel) { pendingDelete = [] }
+                Button("Delete", role: .destructive) {
+                    store.deleteHistory(pendingDelete)
+                    pendingDelete = []
+                }
+            } message: {
+                if pendingDelete.contains(where: { $0.workout?.googleHealthKey != nil }) {
+                    Text("This removes the selected entries from Air HUD. Google Health keeps the original workouts.")
+                } else {
+                    Text("This removes the selected entries from Air HUD history.")
+                }
+            }
+            .task { await store.refreshFitbitHistory() }
+            .refreshable { await store.refreshFitbitHistory() }
+        }
+    }
+
+    private func source(for entry: WorkoutHistoryEntry) -> String {
+        if entry.workout?.googleHealthKey != nil { return "Google Health" }
+        return entry.workout != nil ? "Manual entry" : "Air HUD"
+    }
+}
+
+@MainActor
+private struct ManualWorkoutView: View {
+    @ObservedObject var store: WorkoutStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var start = Date().addingTimeInterval(-1800)
+    @State private var minutes = "30"
+    @State private var distance = ""
+
+    private var workout: WorkoutLog? {
+        guard let minutes = try? Double(minutes, format: .number), minutes.isFinite, minutes > 0 else { return nil }
+        let seconds = minutes * 60
+        let end = start.addingTimeInterval(seconds)
+        guard end <= Date() else { return nil }
+        let distance = distance.trimmingCharacters(in: .whitespacesAndNewlines)
+        let meters = (try? Double(distance, format: .number)).map { $0 * (store.miles ? 1609.344 : 1000) }
+        guard distance.isEmpty || meters != nil else { return nil }
+        return WorkoutLog(title: title, start: start, end: end, activeSeconds: seconds, distanceMeters: meters)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Activity", text: $title)
+                DatePicker("Started", selection: $start, in: ...Date())
+                TextField("Duration in minutes", text: $minutes).keyboardType(.decimalPad)
+                TextField("Distance in \(store.distanceUnit) (optional)", text: $distance).keyboardType(.decimalPad)
+                if let error = store.storageError { Text(error).foregroundStyle(.orange) }
+            }
+            .navigationTitle("Add workout")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if let workout, store.addManualWorkout(workout) { dismiss() }
+                    }
+                    .disabled(workout == nil)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct WorkoutHistoryDetail: View {
+    @ObservedObject var store: WorkoutStore
+    let id: UUID
+    @State private var consoleDistance = ""
+
+    private var enteredDistance: Double? {
+        guard let value = try? Double(consoleDistance, format: .number), value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    var body: some View {
+        if let entry = store.historyEntries.first(where: { $0.id == id || $0.monitoring?.id == id || $0.workout?.id == id }) {
+            Form {
+                LabeledContent("Started") { Text(entry.startedAt, format: .dateTime.year().month().day().hour().minute()) }
+                LabeledContent("Duration", value: HUDFormatter.duration(entry.activeSeconds))
+                let meters = entry.monitoring?.treadmillDistanceMeters ?? entry.workout?.distanceMeters
+                    ?? entry.monitoring?.recordedDistanceMeters ?? 0
+                if meters > 0 {
+                    LabeledContent("Distance", value: String(format: "%.2f %@", meters / (store.miles ? 1609.344 : 1000),
+                                                             store.distanceUnit))
+                }
+                if let session = entry.monitoring {
+                    if session.canLogTreadmillDistance && session.environment != .outdoor && entry.workout?.distanceMeters == nil {
+                        DisclosureGroup(session.treadmillDistanceMeters == nil ? "Enter treadmill distance" : "Edit treadmill distance") {
+                            TextField("Distance in \(store.distanceUnit)", text: $consoleDistance).keyboardType(.decimalPad)
+                            Button("Save distance") {
+                                if let enteredDistance {
+                                    store.logTreadmillDistance(for: session.id, distance: enteredDistance)
+                                    consoleDistance = ""
+                                }
+                            }
+                            .disabled(enteredDistance == nil)
+                        }
+                    }
+                    if entry.workout == nil, session.environment == .outdoor, session.distanceMeters >= 20 {
+                        let pace = HUDFormatter.pace(seconds: session.activeSeconds, meters: session.distanceMeters, miles: store.miles)
+                        LabeledContent("GPS average pace", value: "\(pace) /\(store.distanceUnit)")
+                    }
+                    Section("Air HUD monitoring") {
+                        LabeledContent("Average HR", value: session.averageHeartRate.map { "\($0) BPM" } ?? "—")
+                        LabeledContent("Maximum HR", value: session.peakHeartRate.map { "\($0) BPM" } ?? "—")
+                        LabeledContent("Steps · \(session.stepsSource.label)", value: session.steps.map(String.init) ?? "Awaiting sync")
+                    }
+                    Section("Time in zone") {
+                        ForEach(HeartRateZone.allCases, id: \.rawValue) { zone in
+                            LabeledContent(zone.label, value: HUDFormatter.duration(session.zoneSeconds[zone.rawValue]))
+                        }
+                    }
+                }
+            }
+            .navigationTitle(entry.title)
+            .onAppear { store.refreshFitbitSteps() }
         }
     }
 }
@@ -220,23 +393,34 @@ private struct HistoryView: View {
 @MainActor
 private struct SettingsView: View {
     @ObservedObject var store: WorkoutStore
+    @ObservedObject var spotify: SpotifyNowPlaying
     var body: some View {
         NavigationStack {
             Form {
                 Section("Workout") {
-                    Toggle("Outdoor GPS · running / walking", isOn: $store.outdoor).disabled(store.active)
+                    Toggle("Outdoor GPS", isOn: $store.outdoor).disabled(store.active)
                     Toggle("Use miles", isOn: $store.miles)
                     Stepper("Maximum heart rate: \(store.maximumHeartRate)", value: $store.maximumHeartRate, in: 100...240).disabled(store.active)
-                    Text("Zones use 50, 60, 70, 80 and 90% of your configured maximum. The maximum is saved with each workout. Pace is the active-time average from iPhone GPS.")
+                    Text("Zones use 50, 60, 70, 80 and 90% of your configured maximum. Treadmill mode uses Fitbit sync. Outdoor mode uses GPS for pace and distance.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("Demo") {
-                    Toggle("Simulate sensor and workout data", isOn: Binding(get: { store.demo }, set: { store.setDemo($0) })).disabled(store.active)
-                    Text("Demo mode labels simulated readings and saved workouts. Finish the current workout before switching modes.").font(.caption).foregroundStyle(.secondary)
-                }
+                SpotifySettingsSection(spotify: spotify)
                 Section("Data sources") {
-                    Text("Heart rate: Fitbit Air Bluetooth\nPace and distance: iPhone GPS\nSteps: iPhone motion sensor\nHistory: this iPhone")
-                    Text("Fitbit cloud steps, calories and workout history are not connected in this prototype.").font(.caption).foregroundStyle(.secondary)
+                    Picker("Outdoor step source", selection: $store.stepSource) {
+                        Text("Fitbit sync").tag(WorkoutStepSource.fitbit)
+                        Text("iPhone").tag(WorkoutStepSource.phone)
+                    }.disabled(store.active)
+                    if store.stepSource == .fitbit {
+                        if store.fitbitStepAccessRequested {
+                            Button("Refresh synced steps") { store.refreshFitbitSteps(checkSource: true) }
+                        } else {
+                            Button("Allow Fitbit step access") { Task { await store.enableFitbitSteps() } }
+                        }
+                        Text(store.fitbitStatus).font(.caption).foregroundStyle(.secondary)
+                        Text("In Google Health, connect Apple Health and allow Steps and Exercise under Write. Treadmill workouts use Fitbit sync.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("Heart rate: Fitbit Air Bluetooth")
                     SensorStatus(sensors: store.sensors)
                 }
                 Section("About") {

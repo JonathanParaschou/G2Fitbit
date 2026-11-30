@@ -1,12 +1,60 @@
 import Foundation
 
 public enum WorkoutState: String, Codable { case running, paused, finished }
+public enum WorkoutEnvironment: String, Codable { case treadmill, outdoor }
+public enum WorkoutStepSource: String, Codable, CaseIterable {
+    case fitbit, phone, demo
+
+    public var label: String {
+        switch self {
+        case .fitbit: return "Fitbit sync"
+        case .phone: return "iPhone"
+        case .demo: return "Simulated"
+        }
+    }
+}
+
+public struct WorkoutStepSample {
+    public let start: Date
+    public let end: Date
+    public let count: Double
+
+    public init(start: Date, end: Date, count: Double) {
+        self.start = start
+        self.end = end
+        self.count = count
+    }
+
+    public static func total(_ samples: [Self], during intervals: [DateInterval]) -> Int? {
+        var total: Double?
+        for sample in samples where sample.count.isFinite && sample.count >= 0 {
+            let duration = sample.end.timeIntervalSince(sample.start)
+            guard duration >= 0 else { continue }
+            if duration == 0 {
+                if intervals.contains(where: { $0.start <= sample.start && sample.start < $0.end }) {
+                    total = (total ?? 0) + sample.count
+                }
+                continue
+            }
+            let overlap = intervals.reduce(0.0) { seconds, interval in
+                seconds + max(0, min(sample.end, interval.end).timeIntervalSince(max(sample.start, interval.start)))
+            }
+            guard overlap > 0 else { continue }
+            // Estimate a boundary minute from its overlap. Coarse totals can't
+            // be attributed to a workout unless their entire window is inside it.
+            guard duration <= 300 || overlap >= duration else { continue }
+            total = (total ?? 0) + sample.count * min(1, overlap / duration)
+        }
+        return total.flatMap { Int(exactly: $0.rounded()) }
+    }
+}
 
 public struct WorkoutSession: Codable, Identifiable {
     public let id: UUID
     public let startedAt: Date
-    public let isDemo: Bool
+    public let isDemo: Bool // Retained for workouts saved by earlier builds.
     public let maximumHeartRate: Int
+    public let environment: WorkoutEnvironment?
     public private(set) var state: WorkoutState = .running
     public private(set) var endedAt: Date?
     public private(set) var activeSeconds: TimeInterval = 0
@@ -16,18 +64,43 @@ public struct WorkoutSession: Codable, Identifiable {
     public private(set) var peakHeartRate: Int?
     public private(set) var zoneSeconds = Array(repeating: 0.0, count: 6)
     public private(set) var distanceMeters: Double = 0
+    public private(set) var treadmillDistanceMeters: Double?
+    public private(set) var syncedTreadmill: FitbitRun?
     public private(set) var phoneSteps = 0
     public private(set) var lastUpdatedAt: Date
+    public private(set) var fitbitSteps: Int?
+    private var stepSource: WorkoutStepSource?
+    private var completedStepIntervals: [DateInterval]?
+    private var stepIntervalStart: Date?
     private var runningSince: Date?
     private var previousSampleAt: Date?
     private var previousZone: HeartRateZone?
 
-    public init(now: Date = Date(), isDemo: Bool = false, maximumHeartRate: Int = 185) {
+    public init(now: Date = Date(), maximumHeartRate: Int = 185,
+                stepSource: WorkoutStepSource = .phone, environment: WorkoutEnvironment? = nil) {
         id = UUID(); startedAt = now; lastUpdatedAt = now; runningSince = now
-        self.isDemo = isDemo
+        isDemo = false
         self.maximumHeartRate = min(240, max(100, maximumHeartRate))
+        self.environment = environment
+        self.stepSource = environment == .treadmill ? .fitbit : stepSource == .demo ? .phone : stepSource
+        if self.stepSource == .fitbit { stepIntervalStart = now }
     }
 
+    public var stepsSource: WorkoutStepSource { stepSource ?? (isDemo ? .demo : .phone) }
+    public var steps: Int? { stepsSource == .fitbit ? fitbitSteps : phoneSteps }
+    public func stepIntervals(at now: Date) -> [DateInterval] {
+        var intervals = completedStepIntervals ?? []
+        if let start = stepIntervalStart, now > start { intervals.append(DateInterval(start: start, end: now)) }
+        return intervals
+    }
+    private mutating func closeStepInterval(at end: Date) {
+        completedStepIntervals = stepIntervals(at: end)
+        stepIntervalStart = nil
+    }
+    public mutating func setFitbitSteps(_ count: Int?) {
+        guard stepsSource == .fitbit else { return }
+        fitbitSteps = count
+    }
     public var averageHeartRate: Int? {
         sampleCount == 0 ? nil : Int((Double(heartRateSum) / Double(sampleCount)).rounded())
     }
@@ -51,11 +124,13 @@ public struct WorkoutSession: Codable, Identifiable {
     }
     public mutating func pause(at now: Date) {
         guard state == .running else { return }
+        if stepsSource == .fitbit { closeStepInterval(at: now) }
         activeSeconds = elapsed(at: now); runningSince = nil
         state = .paused; lastUpdatedAt = now; resetSampleContinuity()
     }
     public mutating func resume(at now: Date) {
         guard state == .paused else { return }
+        if stepsSource == .fitbit { stepIntervalStart = now }
         runningSince = now; state = .running; lastUpdatedAt = now
         resetSampleContinuity()
     }
@@ -68,8 +143,14 @@ public struct WorkoutSession: Codable, Identifiable {
         guard state == .running, meters.isFinite, meters > 0 else { return }
         distanceMeters += meters; lastUpdatedAt = max(lastUpdatedAt, now)
     }
+    public var canLogTreadmillDistance: Bool { state == .finished && !isDemo }
+    public var recordedDistanceMeters: Double { treadmillDistanceMeters ?? syncedTreadmill?.meters ?? distanceMeters }
+    public mutating func setTreadmillDistance(_ meters: Double) {
+        guard canLogTreadmillDistance, meters.isFinite, meters > 0 else { return }
+        treadmillDistanceMeters = meters
+    }
     public mutating func addSteps(_ count: Int, at now: Date) {
-        guard state == .running, count > 0 else { return }
+        guard state == .running, stepsSource != .fitbit, count > 0 else { return }
         phoneSteps += count; lastUpdatedAt = max(lastUpdatedAt, now)
     }
     /// Checkpoint clock time before writing to disk, so a relaunch never counts downtime.
@@ -78,10 +159,18 @@ public struct WorkoutSession: Codable, Identifiable {
         activeSeconds = elapsed(at: now); runningSince = now; lastUpdatedAt = now
     }
     public mutating func recoverAfterRelaunch() {
-        if state == .running { state = .paused; runningSince = nil }
+        if state == .running {
+            if stepsSource == .fitbit { closeStepInterval(at: lastUpdatedAt) }
+            state = .paused; runningSince = nil
+        }
         resetSampleContinuity()
     }
     public mutating func resetSampleContinuity() { previousSampleAt = nil; previousZone = nil }
+}
+
+/// The distance field from older Google Health imports is still readable.
+public struct FitbitRun: Codable {
+    public let meters: Double
 }
 
 public struct GPSFix {

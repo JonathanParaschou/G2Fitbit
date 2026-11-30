@@ -9,6 +9,7 @@ packages:
     path: ..
 settings:
   base:
+    AIRHUD_DISPLAY_NAME: Air HUD
     SWIFT_VERSION: '5.0'
     MARKETING_VERSION: '0.1.0'
     CURRENT_PROJECT_VERSION: '1'
@@ -23,12 +24,20 @@ targets:
       - Vendor/OpenEvenSDK
     dependencies:
       - package: AirHUDCore
+    entitlements:
+      path: AirHUD.entitlements
+      properties:
+        com.apple.developer.healthkit: true
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: Air HUD
+        CFBundleDisplayName: '$(AIRHUD_DISPLAY_NAME)'
         CFBundleShortVersionString: '$(MARKETING_VERSION)'
         CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
+        CFBundleURLTypes:
+          - CFBundleURLName: '$(PRODUCT_BUNDLE_IDENTIFIER).spotify'
+            CFBundleURLSchemes:
+              - dev.airhud.spotify
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -36,13 +45,19 @@ targets:
           - bluetooth-central
           - location
         NSBluetoothAlwaysUsageDescription: Air HUD reads your Fitbit Air heart rate and displays workout stats on your Even G2 glasses.
+        NSHealthShareUsageDescription: Air HUD reads steps and workouts synced by Google Health to show Fitbit step counts and workout history.
         NSLocationWhenInUseUsageDescription: Air HUD uses your iPhone GPS during outdoor workouts to calculate pace and distance.
         NSMotionUsageDescription: Air HUD counts steps from your iPhone during workouts.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.airhud.ios
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        'PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]': 'dev.airhud.ios.$(DEVELOPMENT_TEAM:lower)'
         TARGETED_DEVICE_FAMILY: '1'
         GENERATE_INFOPLIST_FILE: false
+      configs:
+        Debug:
+          'AIRHUD_DISPLAY_NAME[sdk=iphoneos*]': Air HUD Dev
 schemes:
   AirHUD:
     build:

@@ -13,6 +13,7 @@
 // (left first, then right). EvenHub traffic (native containers, images) goes to
 // the RIGHT ARM ONLY.
 
+import AirHUDCore
 import Foundation
 import Combine
 import CoreBluetooth
@@ -22,12 +23,23 @@ enum G2Status: String {
     case disconnected, scanning, connecting, authenticating, ready, error
 }
 
+struct HUDNowPlaying: Equatable {
+    let text: EvenHub.TrackText
+    let cover: CGImage?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.cover === rhs.cover
+    }
+}
+
 final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     @Published private(set) var status: G2Status = .disconnected
     @Published private(set) var detail: String = ""
     @Published private(set) var lastDisplayError: String?
     @Published private(set) var lastDisplayUpdate: Date?
+    @Published private(set) var workoutUsingGraphics = false
+    @Published private(set) var autoConnectEnabled = UserDefaults.standard.bool(forKey: "airhud.g2.autoConnect")
 
     /// Native container event callbacks (optional - a bridge can ignore taps).
     /// onListTap(containerName, rowIndex, itemName) - CLICK on a list row.
@@ -51,6 +63,12 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         var servicesDone = 0
         var frameAssembler = G2FrameAssembler()
         init(_ s: String) { side = s }
+
+        func resetTransport() {
+            frameAssembler.reset()
+            write = nil; displayWrite = nil; notify = nil
+            ready = false; servicesDone = 0; servicesTotal = 0
+        }
     }
     private let left  = Arm("L")
     private let right = Arm("R")
@@ -60,12 +78,21 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     private var heartbeatTask: Task<Void, Never>?
     private var displayRefreshTask: Task<Void, Never>?
     private var lastText: String?
-    private var userDisconnected = false
+    private var userDisconnected: Bool { !autoConnectEnabled }
+    private var savedArms = UserDefaults.standard.dictionary(forKey: "airhud.g2.arms") as? [String: String] ?? [:]
+    private var retryConnection: DispatchWorkItem?
+    private var retryDelay: TimeInterval = 5
+    var hasSavedPair: Bool { savedArms["L"] != nil && savedArms["R"] != nil }
     private var scanTimeout: DispatchWorkItem?
     private var wantsScan = false
     private var authenticationTask: Task<Void, Never>?
     private var connectionGeneration = UUID()
     private var connectionDeadline: DispatchWorkItem?
+
+    override init() {
+        super.init()
+        if autoConnectEnabled { startConnectionAttempt() }
+    }
 
     private func log(_ m: String) { /* Enable locally when diagnosing protocol issues. */ }
     private func setStatus(_ s: G2Status, _ d: String = "") { status = s; detail = d }
@@ -79,8 +106,22 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     // ---- connect / scan -----------------------------------------------------
     func connect() {
         guard status == .disconnected || status == .error else { return }
-        disconnect() // Clear stale tasks and half-open arms before a fresh attempt.
-        userDisconnected = false
+        autoConnectEnabled = true
+        UserDefaults.standard.set(true, forKey: "airhud.g2.autoConnect")
+        retryDelay = 5
+        startConnectionAttempt()
+    }
+
+    func findAnotherPair() {
+        disconnect()
+        savedArms.removeAll()
+        UserDefaults.standard.removeObject(forKey: "airhud.g2.arms")
+        connect()
+    }
+
+    private func startConnectionAttempt() {
+        guard autoConnectEnabled else { return }
+        clearConnection()
         setStatus(.scanning)
         armConnectionDeadline()
         wantsScan = true
@@ -88,30 +129,46 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
             central = CBCentralManager(delegate: self, queue: nil)   // nil → main queue
         } else if central?.state == .poweredOn {
             beginScan()
+        } else if let central {
+            centralManagerDidUpdateState(central)
         }
+    }
+
+    private func connectionFailed(_ message: String) {
+        clearConnection()
+        setStatus(.error, message)
+        guard autoConnectEnabled, central?.state == .poweredOn else { return }
+        let retry = DispatchWorkItem { [weak self] in self?.startConnectionAttempt() }
+        retryConnection = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay, execute: retry)
+        retryDelay = min(30, retryDelay * 2)
     }
 
     private func beginScan() {
         wantsScan = false
-        for a in arms { a.peripheral = nil; a.write = nil; a.notify = nil; a.ready = false }
+        guard let central, autoConnectEnabled else { return }
 
         // An arm that iOS already holds a connection to (shows as "Connected" in
         // Settings → Bluetooth) is NEVER reported by scanForPeripherals. Adopt
         // those first, then scan only for whatever's left.
         adoptConnected()
+        if hasSavedPair {
+            let ids = savedArms.values.compactMap { UUID(uuidString: $0) }
+            for peripheral in central.retrievePeripherals(withIdentifiers: ids) {
+                if let arm = slot(for: peripheral, name: peripheral.name ?? "") { attach(peripheral, to: arm) }
+            }
+        }
         if left.peripheral != nil && right.peripheral != nil {
             log("both arms already connected - adopted, no scan needed")
             return
         }
 
         log("scanning for remaining arm(s)… (have L:\(left.peripheral != nil) R:\(right.peripheral != nil))")
-        central?.scanForPeripherals(withServices: [G2Protocol.serviceUUID],
+        central.scanForPeripherals(withServices: [G2Protocol.serviceUUID],
                                     options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         let t = DispatchWorkItem { [weak self] in
             guard let self, !(self.left.ready && self.right.ready) else { return }
-            self.disconnect()
-            self.setStatus(.error, "Scan timeout - L:\(self.left.peripheral != nil) R:\(self.right.peripheral != nil)")
-            self.log("scan timeout - L found:\(self.left.peripheral != nil) R found:\(self.right.peripheral != nil)")
+            self.connectionFailed("G2 not found. Wake the glasses and check the Even app.")
         }
         scanTimeout = t
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: t)
@@ -121,15 +178,18 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         connectionDeadline?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.status != .ready, !self.userDisconnected else { return }
-            self.disconnect()
-            self.setStatus(.error, "G2 connection timed out. Close the Even app and retry.")
+            self.connectionFailed("G2 connection timed out. Check that both arms are awake.")
         }
         connectionDeadline = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: item)
     }
 
     /// Pick a slot for a peripheral by its name; nil if both slots are taken.
-    private func slot(forName name: String) -> Arm? {
+    private func slot(for peripheral: CBPeripheral, name: String) -> Arm? {
+        if hasSavedPair {
+            return arms.first { $0.peripheral == nil && savedArms[$0.side] == peripheral.identifier.uuidString }
+        }
+        guard name.localizedCaseInsensitiveContains("Even"), armFor(peripheral) == nil else { return nil }
         let upper = name.uppercased()
         if upper.contains("_L_") || upper.contains("LEFT")  { return left.peripheral == nil ? left : nil }
         if upper.contains("_R_") || upper.contains("RIGHT") { return right.peripheral == nil ? right : nil }
@@ -138,27 +198,32 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         return nil
     }
 
+    private func attach(_ peripheral: CBPeripheral, to arm: Arm) {
+        arm.peripheral = peripheral
+        peripheral.delegate = self
+        central?.connect(peripheral, options: nil)
+        setStatus(.connecting, left.peripheral == nil ? "Waiting for left arm" : right.peripheral == nil ? "Waiting for right arm" : "Connecting both arms")
+    }
+
     /// Adopt arms iOS is already connected to (scan won't surface those).
     private func adoptConnected() {
         guard let central else { return }
         let connected = central.retrieveConnectedPeripherals(withServices: [G2Protocol.serviceUUID])
         for p in connected {
             let name = p.name ?? ""
-            guard name.contains("Even"), let arm = slot(forName: name) else { continue }
-            log("adopting already-connected \(arm.side): '\(name)'")
-            arm.peripheral = p
-            p.delegate = self
-            central.connect(p, options: nil)
-            setStatus(.connecting, "L:\(left.peripheral != nil) R:\(right.peripheral != nil)")
+            if let arm = slot(for: p, name: name) { attach(p, to: arm) }
         }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
-        case .poweredOn:    if wantsScan { beginScan() }
-        case .poweredOff:   disconnect(); setStatus(.error, "Bluetooth is off")
-        case .unauthorized: disconnect(); setStatus(.error, "Bluetooth permission denied")
-        case .unsupported:  disconnect(); setStatus(.error, "Bluetooth not supported")
+        case .poweredOn:
+            if wantsScan { beginScan() }
+            else if autoConnectEnabled, status == .disconnected || status == .error { startConnectionAttempt() }
+        case .poweredOff:   connectionFailed("Bluetooth is off")
+        case .resetting:    connectionFailed("Bluetooth is restarting")
+        case .unauthorized: connectionFailed("Bluetooth permission denied")
+        case .unsupported:  connectionFailed("Bluetooth is unavailable on this device")
         default: break
         }
     }
@@ -169,22 +234,8 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
                         rssi RSSI: NSNumber) {
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = peripheral.name ?? advName ?? ""
-        guard name.contains("Even") else { return }
-
-        // Classify L/R by name; fall back to filling whichever slot is empty.
-        let upper = name.uppercased()
-        let arm: Arm
-        if upper.contains("_L_") || upper.contains("LEFT")      { arm = left }
-        else if upper.contains("_R_") || upper.contains("RIGHT") { arm = right }
-        else if left.peripheral == nil                           { arm = left }
-        else                                                     { arm = right }
-
-        guard arm.peripheral == nil else { return }   // already have this side
-        log("discovered \(arm.side): '\(name)' rssi=\(RSSI)")
-        arm.peripheral = peripheral
-        peripheral.delegate = self
-        central.connect(peripheral, options: nil)
-        setStatus(.connecting, "L:\(left.peripheral != nil) R:\(right.peripheral != nil)")
+        guard autoConnectEnabled, let arm = slot(for: peripheral, name: name) else { return }
+        attach(peripheral, to: arm)
 
         if left.peripheral != nil && right.peripheral != nil {
             central.stopScan()
@@ -203,47 +254,28 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard armFor(peripheral) != nil else { return }
-        log("\(armFor(peripheral)?.side ?? "?") didFailToConnect: \(error?.localizedDescription ?? "unknown")")
-        disconnect()
-        setStatus(.error, error?.localizedDescription ?? "Connection failed")
+        connectionFailed(error?.localizedDescription ?? "Could not connect to G2")
     }
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        let arm = armFor(peripheral)
-        guard arm != nil else { return } // Ignore callbacks from an old connection generation.
-        arm?.frameAssembler.reset()
-        connectionGeneration = UUID()
-        authenticationTask?.cancel(); authenticationTask = nil
-        log("\(arm?.side ?? "?") disconnected: \(error?.localizedDescription ?? "")")
-        arm?.ready = false
-        arm?.write = nil; arm?.notify = nil
-        heartbeatTask?.cancel(); heartbeatTask = nil
-        evenHubPrimed = false; imageMode = false; nativeMode = false; warmedUp = false  // re-prime on reconnect
-        nativeCreated = false; lastListRows.removeAll(); lastTextContent.removeAll(); nativeShape = .none
-        ehSession = 1; ehSeq = 0; ehMagic = 1; ehNeedsJump = false; ehAckMisses = 0
-        tileFP.removeAll(); lastRenderFP = 0
-        for (_, box) in pendingAcks { box.resolve(nil) }; pendingAcks.removeAll()
-        let waiters = txReadyConts; txReadyConts.removeAll(); for c in waiters { c.resume() }
-
-        if userDisconnected {
-            setStatus(.disconnected, error?.localizedDescription ?? "")
+        guard let arm = armFor(peripheral), autoConnectEnabled else { return }
+        let side = arm === left ? "Left" : "Right"
+        guard status == .ready, central.state == .poweredOn else {
+            connectionFailed("\(side) arm disconnected. Trying again automatically.")
             return
         }
-        // Auto-reconnect the dropped arm (CoreBluetooth reconnects when it reappears).
-        setStatus(.connecting, "reconnecting \(arm?.side ?? "?")…")
+        // Keep the other arm's connection and let Core Bluetooth wait for the lost arm.
+        arm.resetTransport()
+        resetSession()
+        setStatus(.connecting, "Reconnecting \(side.lowercased()) arm")
         armConnectionDeadline()
-        if let p = arm?.peripheral {
-            log("auto-reconnecting \(arm?.side ?? "?")…")
-            central.connect(p, options: nil)
-        } else {
-            connect()
-        }
+        central.connect(peripheral, options: nil)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        if let error { log("didDiscoverServices error: \(error.localizedDescription)"); setStatus(.error, error.localizedDescription); return }
         guard let arm = armFor(peripheral) else { return }
+        if let error { connectionFailed(error.localizedDescription); return }
         let services = peripheral.services ?? []
         arm.servicesTotal = services.count
         arm.servicesDone = 0
@@ -297,7 +329,7 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         } else if arm.ready, status != .authenticating, status != .ready {
             setStatus(.connecting, "waiting for \(left.ready ? "R" : "L") arm")
         } else if arm.write == nil {
-            setStatus(.error, "\(arm.side): no writable characteristic")
+            connectionFailed("\(arm.side): no writable characteristic")
         }
     }
 
@@ -333,13 +365,12 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
             if (flag == 0x01 || flag == 0x06), let ev = EvenHub.parseEvent(pb) {
                 log("    ↳ EvenHub event \(ev)")
                 DispatchQueue.main.async { self.dispatchEvent(ev) }
-            } else {
+            } else if flag == EvenHub.flagResponse, arm === right {
                 let r = EvenHub.parseResponse(pb)
                 log("    ↳ \(EvenHub.describeResponse(pb))")
-                if let box = pendingAcks.removeValue(forKey: r.magic) {
-                    // A received createResp omits its zero success enum. A timeout
-                    // still resolves nil and must never be mistaken for success.
-                    box.resolve(r.result ?? (r.cmd == 1 ? 0 : nil))
+                if let box = pendingAcks[r.magic], box.responseCommand == r.cmd {
+                    pendingAcks.removeValue(forKey: r.magic)
+                    box.resolve(r.acknowledgedResult)
                 }
             }
         }
@@ -350,7 +381,7 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         log("\(armFor(peripheral)?.side ?? "?") notify \(characteristic.isNotifying ? "ENABLED" : "disabled")\(error.map { " - \($0.localizedDescription)" } ?? "")")
         guard let arm = armFor(peripheral), characteristic === arm.notify else { return }
         if let error {
-            disconnect(); setStatus(.error, error.localizedDescription); return
+            connectionFailed(error.localizedDescription); return
         }
         updateReadiness(arm)
     }
@@ -388,11 +419,12 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         case .sysEvent(let type, _):
             // FOREGROUND_EXIT(5)/ABNORMAL_EXIT(6)/SYSTEM_EXIT(7): page torn down.
             if type == 5 || type == 6 || type == 7 {
-                evenHubPrimed = false; nativeCreated = false
+                evenHubPrimed = false; nativeCreated = false; resetWorkoutLayout()
                 lastListRows.removeAll(); lastTextContent.removeAll(); nativeShape = .none
                 heartbeatTask?.cancel(); heartbeatTask = nil
             }
-            onPageEvent?("", type)
+            if type == 0, workoutUsingGraphics, tapGate() { onTextTap?("hudInput") }
+            else { onPageEvent?("", type) }
         case .privateEvent(let name, _, let eventData):
             onPageEvent?(name, eventData)
         case .other:
@@ -412,7 +444,12 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         }
         await sleep(500)
         guard !Task.isCancelled, generation == connectionGeneration, left.ready, right.ready, !userDisconnected else { return }
-        setStatus(.ready, "ready")
+        if let leftID = left.peripheral?.identifier, let rightID = right.peripheral?.identifier {
+            savedArms = ["L": leftID.uuidString, "R": rightID.uuidString]
+            UserDefaults.standard.set(savedArms, forKey: "airhud.g2.arms")
+        }
+        retryDelay = 5
+        setStatus(.ready)
         connectionDeadline?.cancel(); connectionDeadline = nil
         log("authenticated - READY")
         startHeartbeat()
@@ -512,6 +549,8 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     // Native HUD dedup caches (skip a re-send when content is unchanged).
     private var lastListRows: [String: [String]] = [:]
     private var lastTextContent: [String: String] = [:]
+    private var workoutLayoutActive = false
+    private var renderedWorkoutTiles: [Int: WorkoutTileContent] = [:]
     private enum NativeShape { case none, list, text }
     private var nativeShape: NativeShape = .none   // current shape of the single HUD container
     // Names already CREATEd in this EvenHub session (Cmd=0 once, Cmd=7 thereafter).
@@ -530,7 +569,7 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     /// are silently dropped → reassembly abort). 8 = envelope header.
     private var ehChunk: Int {
         let maxW = right.peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 180
-        return max(20, min(232, maxW - 8))
+        return max(2, min(232, maxW - 8))
     }
 
     private func nextEhSeq() -> UInt8 { defer { ehSeq = ehSeq &+ 1 }; return ehSeq }
@@ -552,10 +591,12 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     /// the timeout, whichever is first. All access is on the main (CB) queue, so
     /// no isolation is needed - matching the surrounding delegate callbacks.
     final class AckBox {
+        let responseCommand: Int
         private var value: Int?
         private var resolved = false
         private var cont: CheckedContinuation<Int?, Never>?
         var timeout: Task<Void, Never>?            // torn down the instant the real ack lands
+        init(command: Int) { responseCommand = command + 1 }
         func resolve(_ r: Int?) {
             guard !resolved else { return }
             resolved = true; value = r
@@ -587,17 +628,19 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     @MainActor
     private func writeRightFlow(_ data: [UInt8]) async {
         guard let p = right.peripheral, let w = right.write else { return }
+        let generation = connectionGeneration
         // Bail (don't re-park) if the arm drops mid-burst - peripheralIsReady will
         // never fire for a disconnected peripheral, so re-suspending would hang the
         // whole stream chain. disconnect() resumes any parked waiter; this guard
         // makes the resumed task fall through instead of re-appending.
-        while p.state == .connected && !p.canSendWriteWithoutResponse {
+        while generation == connectionGeneration, !Task.isCancelled,
+              p.state == .connected, !p.canSendWriteWithoutResponse {
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                 if p.canSendWriteWithoutResponse || p.state != .connected { c.resume() }
                 else { txReadyConts.append(c) }
             }
         }
-        guard p.state == .connected else { return }
+        guard generation == connectionGeneration, !Task.isCancelled, p.state == .connected else { return }
         p.writeValue(Data(data), for: w, type: .withoutResponse)
     }
 
@@ -606,11 +649,23 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     /// The timeout is armed only AFTER the frames are written, so backpressure
     /// can't time the ack out before the firmware has even seen the message.
     @MainActor
-    private func fireEvenHub(_ pb: [UInt8], magic: Int, timeoutMs: Int) async -> AckBox {
-        let box = AckBox()
+    private func fireEvenHub(_ pb: [UInt8], command: Int, magic: Int, timeoutMs: Int,
+                            frameDelayMs: UInt64 = 0) async -> AckBox {
+        let box = AckBox(command: command)
+        let generation = connectionGeneration
         pendingAcks[magic] = box
         let frames = G2Protocol.framePb(seq: nextEhSeq(), sid: EvenHub.sid, flag: EvenHub.flagRequest, pb, chunk: ehChunk)
-        for f in frames { await writeRightFlow(f) }
+        for (index, frame) in frames.enumerated() {
+            guard generation == connectionGeneration, !Task.isCancelled else { break }
+            await writeRightFlow(frame)
+            if frameDelayMs > 0, index + 1 < frames.count { await sleep(frameDelayMs) }
+        }
+        guard pendingAcks[magic] === box else { return box }
+        if Task.isCancelled {
+            pendingAcks.removeValue(forKey: magic)
+            box.resolve(nil)
+            return box
+        }
         box.timeout = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
             if pendingAcks[magic] === box { pendingAcks.removeValue(forKey: magic); box.resolve(nil) }
@@ -620,8 +675,8 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
 
     /// One-shot fire-and-wait (prelude / create).
     @MainActor
-    private func sendEvenHubAck(_ pb: [UInt8], magic: Int, timeoutMs: Int = 3000) async -> Int? {
-        await fireEvenHub(pb, magic: magic, timeoutMs: timeoutMs).wait()
+    private func sendEvenHubAck(_ pb: [UInt8], command: Int, magic: Int) async -> Int? {
+        await fireEvenHub(pb, command: command, magic: magic, timeoutMs: 3000).wait()
     }
 
     /// 2×2 image-container grid covering the full 576×288 lens. Declared once.
@@ -638,7 +693,7 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     private func primeEvenHub() async {
         if nativeCreated {                              // native page is up → tear it down first
             let m = nextMagic()
-            _ = await fireEvenHub(EvenHub.shutDown(magic: m), magic: m, timeoutMs: 1500).wait()
+            _ = await fireEvenHub(EvenHub.shutDown(magic: m), command: EvenHub.Cmd.shutdown, magic: m, timeoutMs: 1500).wait()
             nativeCreated = false; nativeMode = false; evenHubPrimed = false
             lastListRows.removeAll(); lastTextContent.removeAll(); nativeShape = .none
             await sleep(150)
@@ -647,7 +702,7 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         log("EvenHub prime: prelude + create 2×2 grid (MTU chunk \(ehChunk))")
         writeTo(right, EvenHub.prelude)                  // sid 0x01 app-launch, right arm only
         await sleep(500)
-        let cr = await sendEvenHubAck(EvenHub.createStartupPageImages(grid), magic: 201)
+        let cr = await sendEvenHubAck(EvenHub.createStartupPageImages(grid), command: EvenHub.Cmd.create, magic: 201)
         log("create ack: \(cr.map { $0 == 0 ? "createOK" : "result=\($0)" } ?? "no-ack")")
         evenHubPrimed = true
         imageMode = true
@@ -663,31 +718,43 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     /// Prelude + Cmd=0 CREATE the native page (idempotent). Switches the
     /// connection into native mode and out of image mode.
     @MainActor
-    private func primeNative() async {
+    private func primeNative(texts: [EvenHub.TextProp]? = nil) async {
         guard !nativeCreated else { return }
         let generation = connectionGeneration
         // CREATE the page exactly ONCE per session. Do NOT shut down / recreate on
         // navigation - a shutdown makes the firmware fire SYSTEM_EXIT and the
         // recreated page loses tap-event focus (taps die after one screen).
-        log("EvenHub prime (native): prelude + create single full-lens container '\(nativeListName)'")
+        log("EvenHub prime (native): prelude + create single full-lens container")
         if !evenHubPrimed {
-            writeTo(right, EvenHub.prelude)                 // sid 0x01 app-launch, right arm only
+            await writeRightFlow(EvenHub.prelude)           // sid 0x01 app-launch, right arm only
             await sleep(500)
         }
         guard generation == connectionGeneration, !userDisconnected, !Task.isCancelled else { return }
-        // ONE full-lens container, rebuilt in place to flip list↔text. No second
-        // (overlapping) container - that caused ID collision + bleed-through.
-        let pb = EvenHub.createList(name: nativeListName, items: ["…"], magic: 201)
-        let cr = await sendEvenHubAck(pb, magic: 201)
+        let magic = nextMagic()
+        let pb = texts.map { EvenHub.createPage(texts: $0, magic: magic) }
+            ?? EvenHub.createList(name: nativeListName, items: ["…"], magic: magic)
+        let cr = await sendEvenHubAck(pb, command: EvenHub.Cmd.create, magic: magic)
         log("native create ack: \(cr.map { $0 == 0 ? "createOK" : "result=\($0)" } ?? "no-ack")")
-        guard ehOK(cr), right.ready, !userDisconnected, generation == connectionGeneration, !Task.isCancelled else {
-            lastDisplayError = "G2 did not acknowledge display setup. Reconnect or show the HUD again."
+        guard right.ready, !userDisconnected, generation == connectionGeneration, !Task.isCancelled else { return }
+        switch cr {
+        case 0: break
+        case let code?:
+            lastDisplayError = "G2 rejected display setup (code \(code))."
+            return
+        case nil:
+            lastDisplayError = "G2 did not acknowledge display setup."
             return
         }
         evenHubPrimed = true
         nativeMode = true
         imageMode = false
         nativeCreated = true             // create-once; only re-prime after a real SYSTEM_EXIT
+        if let texts {
+            for text in texts { lastTextContent[text.name] = text.content }
+            nativeShape = .text
+            lastDisplayUpdate = Date()
+            lastDisplayError = nil
+        }
         await sleep(200)
     }
 
@@ -707,19 +774,20 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     private func updateListImpl(name: String, rows: [String]) async {
         guard right.ready else { log("updateList: right arm not ready"); return }
         heartbeatTask?.cancel(); heartbeatTask = nil
+        defer { startHeartbeat() }
         await primeNative()
+        guard nativeCreated, !Task.isCancelled else { return }
         // Dedup ONLY when this container is already foreground - otherwise a screen
         // switch (e.g. Back from text) with unchanged rows would be skipped and
         // strand the user on the previous container.
         if nativeShape == .list && lastListRows[name] == rows {
-            log("updateList \(name): deduped"); startHeartbeat(); return
+            log("updateList \(name): deduped"); return
         }
         let magic = nextMagic()
         let pb = EvenHub.rebuildList(name: name, items: rows, magic: magic)
-        let r = await fireEvenHub(pb, magic: magic, timeoutMs: 3000).wait()
+        let r = await sendEvenHubAck(pb, command: EvenHub.Cmd.rebuild, magic: magic)
         if ehOK(r) { lastListRows[name] = rows; lastTextContent[name] = nil; nativeShape = .list }
         log("updateList \(name) (\(rows.count) rows): result=\(r.map(String.init) ?? "no-ack")\(ehOK(r) ? " OK" : "")")
-        startHeartbeat()
     }
 
     /// Cmd=7 switch the container to a TEXT shape with content.
@@ -733,18 +801,22 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         guard right.ready, status == .ready, !userDisconnected else { return }
         let generation = connectionGeneration
         heartbeatTask?.cancel(); heartbeatTask = nil
-        await primeNative()
-        guard nativeCreated, generation == connectionGeneration, !Task.isCancelled else { startHeartbeat(); return }
+        defer { if generation == connectionGeneration { startHeartbeat() } }
+        let needsCreate = !nativeCreated
+        await primeNative(texts: [.init(id: 1, name: name, padding: 4, capture: true, content: content.isEmpty ? "·" : content)])
+        guard !needsCreate, nativeCreated, generation == connectionGeneration, !Task.isCancelled else { return }
         let magic = nextMagic()
         let pb = EvenHub.rebuildText(name: name, content: content, captureEvents: true, magic: magic)
-        let r = await fireEvenHub(pb, magic: magic, timeoutMs: 3000).wait()
+        let r = await sendEvenHubAck(pb, command: EvenHub.Cmd.rebuild, magic: magic)
         guard generation == connectionGeneration, !userDisconnected else { return }
         if ehOK(r) {
             lastTextContent[name] = content; lastListRows[name] = nil; nativeShape = .text
             lastDisplayUpdate = Date(); lastDisplayError = nil
-        } else { lastDisplayError = "G2 display update was not acknowledged" }
+        } else {
+            lastDisplayError = r.map { "G2 rejected display rebuild (code \($0))." }
+                ?? "G2 did not acknowledge display rebuild."
+        }
         log("showText \(name) (\(content.utf8.count)B): result=\(r.map(String.init) ?? "no-ack")\(ehOK(r) ? " OK" : "")")
-        startHeartbeat()
     }
 
     /// Cmd=5 in-place text upgrade (cheap, flicker-free). Deduped.
@@ -756,28 +828,203 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     @MainActor
     private func updateTextImpl(name: String, content: String) async {
         guard right.ready, status == .ready, !userDisconnected else { return }
-        let generation = connectionGeneration
-        heartbeatTask?.cancel(); heartbeatTask = nil
-        await primeNative()
-        guard nativeCreated, generation == connectionGeneration, !Task.isCancelled else { startHeartbeat(); return }
-        // Cmd=5 only works once the text shape is foreground. If it isn't, promote
-        // via a Cmd=7 showText (shape switch) instead of a no-op upgrade.
-        if nativeShape != .text {
-            await showTextImpl(name: name, content: content)   // promote list→text shape first
+        if !nativeCreated || nativeShape != .text || lastDisplayError != nil {
+            await showTextImpl(name: name, content: content)
             return
         }
-        if lastTextContent[name] == content {
-            log("updateText \(name): deduped"); startHeartbeat(); return
-        }
+        guard lastTextContent[name] != content else { return }
+        let generation = connectionGeneration
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        defer { if generation == connectionGeneration { startHeartbeat() } }
         let magic = nextMagic()
         let pb = EvenHub.textUpgrade(name: name, content: content, magic: magic)
-        let r = await fireEvenHub(pb, magic: magic, timeoutMs: 3000).wait()
+        let r = await sendEvenHubAck(pb, command: EvenHub.Cmd.updateText, magic: magic)
         guard generation == connectionGeneration, !userDisconnected else { return }
         if ehOK(r) {
             lastTextContent[name] = content; lastDisplayUpdate = Date(); lastDisplayError = nil
-        } else { lastDisplayError = "G2 display update was not acknowledged" }
+        } else {
+            lastDisplayError = r.map { "G2 rejected the text update (code \($0))." }
+                ?? "G2 did not acknowledge the text update."
+        }
         log("updateText \(name) (\(content.utf8.count)B): result=\(r.map(String.init) ?? "no-ack")\(ehOK(r) ? " OK" : "")")
-        startHeartbeat()
+    }
+
+    private enum WorkoutTileContent: Equatable {
+        case metrics([HUDMetric?])
+        case music(HUDNowPlaying?)
+
+        var isVisible: Bool {
+            switch self {
+            case .metrics(let rows): return rows.contains { $0 != nil }
+            case .music(let track): return track != nil
+            }
+        }
+    }
+
+    private func resetWorkoutLayout() {
+        workoutLayoutActive = false
+        workoutUsingGraphics = false
+        renderedWorkoutTiles.removeAll()
+    }
+
+    @MainActor
+    func updateHUD(_ layout: HUDLayout, nowPlaying: HUDNowPlaying?, retryArtwork: Bool = false) async {
+        await enqueueStream { [weak self] in
+            await self?.updateWorkoutHUDImpl(layout, nowPlaying: nowPlaying, retryArtwork: retryArtwork)
+        }
+    }
+
+    @MainActor
+    private func updateWorkoutHUDImpl(_ layout: HUDLayout, nowPlaying: HUDNowPlaying?, retryArtwork: Bool) async {
+        guard right.ready, status == .ready, !userDisconnected else { return }
+        let generation = connectionGeneration
+        let tiles: [(EvenHub.ImageContainer, WorkoutTileContent)] = [
+            (.init(id: 10, name: "hudHeart", x: 10, y: 132, w: 104, h: 70), .metrics([layout.upperLeft])),
+            (.init(id: 11, name: "hudTime", x: 10, y: 210, w: 144, h: 50), .metrics([layout.lowerLeft])),
+            (.init(id: 12, name: "hudRight", x: 422, y: 160, w: 144, h: 100),
+             .metrics([layout.upperRight, layout.lowerRight])),
+            (.init(id: 13, name: "hudMusic", x: 160, y: 42, w: 256, h: 54), .music(nowPlaying)),
+        ]
+        let fallbackRows = [layout.upperLeft, layout.lowerLeft, layout.upperRight, layout.lowerRight]
+        let text = fallbackRows.enumerated().map { index, metric in
+            let content = metric.map { [$0.value, $0.label].filter { !$0.isEmpty }.joined(separator: "\n") } ?? " "
+            let y = [132, 210, 148, 210][index]
+            return EvenHub.TextProp(id: index + 1, name: "hudMetric\(index)", x: index < 2 ? 10 : 422, y: y,
+                                    w: 144, h: 56, capture: index == 0, content: content)
+        }
+        func isDirty(_ entry: (EvenHub.ImageContainer, WorkoutTileContent)) -> Bool {
+            let (tile, artwork) = entry
+            return renderedWorkoutTiles[tile.id].map { $0 != artwork } ?? artwork.isVisible
+        }
+        let opening = !workoutLayoutActive || lastDisplayError != nil
+        let tryArtwork = (opening || retryArtwork) && !workoutUsingGraphics
+        let graphicsDirty = tiles.contains(where: isDirty)
+        let textDirty = text.contains { lastTextContent[$0.name] != $0.content }
+        guard opening || tryArtwork || (workoutUsingGraphics ? graphicsDirty : textDirty) else { return }
+
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        defer { if generation == connectionGeneration { startHeartbeat() } }
+
+        if opening {
+            if nativeCreated {
+                guard await rebuildWorkoutPage(text, generation: generation) else {
+                    if generation == connectionGeneration { lastDisplayError = "G2 did not acknowledge the workout layout." }
+                    return
+                }
+            } else {
+                await primeNative(texts: text)
+            }
+            guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return }
+            workoutLayoutActive = true
+            workoutUsingGraphics = false
+            lastDisplayError = nil
+        }
+
+        if tryArtwork {
+            // The blank native region captures tap/swipe events for the artwork page.
+            let input = EvenHub.TextProp(id: 1, name: "hudInput", capture: true, content: " ")
+            if await rebuildWorkoutPage([input], images: tiles.map { $0.0 }, generation: generation) {
+                renderedWorkoutTiles.removeAll()
+                workoutUsingGraphics = true
+            } else {
+                guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return }
+                if !(await rebuildWorkoutPage(text, generation: generation)) {
+                    lastDisplayError = "G2 did not restore the side display."
+                }
+                return
+            }
+        }
+
+        if workoutUsingGraphics {
+            for entry in tiles where isDirty(entry) {
+                let (tile, artwork) = entry
+                guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return }
+                if await sendWorkoutTile(artwork, to: tile, generation: generation) {
+                    renderedWorkoutTiles[tile.id] = artwork
+                    lastDisplayUpdate = Date()
+                } else {
+                    guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return }
+                    workoutUsingGraphics = false
+                    if !(await rebuildWorkoutPage(text, generation: generation)) {
+                        lastDisplayError = "G2 did not restore the side display."
+                    }
+                    return
+                }
+            }
+            return
+        }
+
+        for region in text where lastTextContent[region.name] != region.content {
+            guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return }
+            let magic = nextMagic()
+            let update = EvenHub.textUpgrade(containerId: region.id, name: region.name, content: region.content, magic: magic)
+            let result = await sendEvenHubAck(update, command: EvenHub.Cmd.updateText, magic: magic)
+            guard generation == connectionGeneration, nativeCreated else { return }
+            guard ehOK(result) else {
+                lastDisplayError = "G2 did not accept a workout HUD update."
+                return
+            }
+            lastTextContent[region.name] = region.content
+            lastDisplayUpdate = Date()
+        }
+    }
+
+    @MainActor
+    private func rebuildWorkoutPage(_ regions: [EvenHub.TextProp], images: [EvenHub.ImageContainer] = [],
+                                    generation: UUID) async -> Bool {
+        guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return false }
+        let magic = nextMagic()
+        let page = EvenHub.rebuildPage(texts: regions, images: images, magic: magic)
+        let result = await sendEvenHubAck(page, command: EvenHub.Cmd.rebuild, magic: magic)
+        guard generation == connectionGeneration, nativeCreated, ehOK(result), !Task.isCancelled else { return false }
+        lastTextContent = Dictionary(uniqueKeysWithValues: regions.map { ($0.name, $0.content) })
+        lastDisplayUpdate = Date()
+        return true
+    }
+
+    @MainActor
+    private func sendWorkoutTile(_ artwork: WorkoutTileContent, to tile: EvenHub.ImageContainer, generation: UUID) async -> Bool {
+        let bitmap: [UInt8]
+        switch artwork {
+        case .metrics(let rows):
+            let metrics = rows.map { metric in
+                metric.map {
+                    EvenHub.MetricText(value: $0.value, label: $0.label,
+                                       trend: $0.trend?.segments.map { $0.map { CGPoint(x: $0.x, y: $0.y) } } ?? [])
+                }
+            }
+            bitmap = EvenHub.metricsBitmap(metrics, width: tile.w, height: tile.h, trailing: tile.x > 288)
+        case .music(let track):
+            bitmap = EvenHub.musicBitmap(track?.text, cover: track?.cover, width: tile.w, height: tile.h)
+        }
+        guard !bitmap.isEmpty else { return false }
+        // Some firmware acknowledges a new image container's first transfer
+        // without painting it. Send the first bitmap twice before caching it.
+        let fragments = EvenHub.imageFragments(bitmap)
+        let needsWarmup = renderedWorkoutTiles[tile.id] == nil
+        for attempt in 0..<(needsWarmup ? 3 : 2) {
+            guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return false }
+            await sendImageHeartbeatInline()
+            let session = nextSession()
+            var acknowledged = true
+            for (index, fragment) in fragments.enumerated() {
+                guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return false }
+                let magic = nextMagic()
+                let command = EvenHub.imageRawData(containerId: tile.id, name: tile.name, sessionId: session,
+                                                   totalSize: bitmap.count, fragmentIndex: index,
+                                                   data: fragment, magic: magic)
+                let result = await fireEvenHub(command, command: EvenHub.Cmd.updateImage, magic: magic,
+                                              timeoutMs: 1400, frameDelayMs: 11).wait()
+                if result != 4 {
+                    acknowledged = false
+                    ehNeedsJump = true
+                    break
+                }
+            }
+            guard generation == connectionGeneration, nativeCreated, !Task.isCancelled else { return false }
+            if acknowledged && (!needsWarmup || attempt > 0) { return true }
+        }
+        return false
     }
 
     /// Cmd=9 shutdown the native page (optional cleanup).
@@ -786,8 +1033,8 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
         await enqueueStream { [weak self] in
             guard let self, self.right.ready else { return }
             let magic = self.nextMagic()
-            _ = await self.fireEvenHub(EvenHub.shutDown(magic: magic), magic: magic, timeoutMs: 1500).wait()
-            self.nativeCreated = false; self.nativeMode = false
+            _ = await self.fireEvenHub(EvenHub.shutDown(magic: magic), command: EvenHub.Cmd.shutdown, magic: magic, timeoutMs: 1500).wait()
+            self.nativeCreated = false; self.nativeMode = false; self.resetWorkoutLayout()
             self.lastListRows.removeAll(); self.lastTextContent.removeAll()
         }
     }
@@ -876,7 +1123,7 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
             let magic = nextMagic()
             let pb = EvenHub.imageRawData(containerId: c.id, name: c.name, sessionId: sid,
                                           totalSize: bmp.count, fragmentIndex: idx, data: Array(bmp[off..<end]), magic: magic)
-            if await fireEvenHub(pb, magic: magic, timeoutMs: 10000).wait() == nil {
+            if await fireEvenHub(pb, command: EvenHub.Cmd.updateImage, magic: magic, timeoutMs: 10000).wait() == nil {
                 log("warmup \(c.name) frag \(idx): no ack - abort"); return false
             }
             idx += 1; off = end
@@ -913,7 +1160,7 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
                 let magic = nextMagic()
                 let pb = EvenHub.imageRawData(containerId: c.id, name: c.name, sessionId: sid,
                                               totalSize: bmp.count, fragmentIndex: idx, data: Array(bmp[off..<end]), magic: magic)
-                inFlight.append(await fireEvenHub(pb, magic: magic, timeoutMs: 1000))
+                inFlight.append(await fireEvenHub(pb, command: EvenHub.Cmd.updateImage, magic: magic, timeoutMs: 1000))
                 idx += 1; off = end
             }
             if !aborted { streamed.append((c.id, f)) }
@@ -1021,30 +1268,45 @@ final class G2Connection: NSObject, ObservableObject, CBCentralManagerDelegate, 
     private func sleep(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
 
     func disconnect() {
-        userDisconnected = true
+        autoConnectEnabled = false
+        UserDefaults.standard.set(false, forKey: "airhud.g2.autoConnect")
+        clearConnection()
+        setStatus(.disconnected)
+    }
+
+    private func clearConnection() {
+        retryConnection?.cancel(); retryConnection = nil
         connectionDeadline?.cancel(); connectionDeadline = nil
-        wantsScan = false; connectionGeneration = UUID()
+        wantsScan = false
         central?.stopScan()
+        scanTimeout?.cancel(); scanTimeout = nil
+        resetSession()
+        for arm in arms {
+            if let peripheral = arm.peripheral { central?.cancelPeripheralConnection(peripheral) }
+            arm.peripheral = nil
+            arm.resetTransport()
+        }
+    }
+
+    private func resetSession() {
+        connectionGeneration = UUID()
         authenticationTask?.cancel(); authenticationTask = nil
         streamTask?.cancel(); streamTask = nil
         for (_, box) in pendingAcks { box.resolve(nil) }; pendingAcks.removeAll()
         let waiters = txReadyConts; txReadyConts.removeAll(); for waiter in waiters { waiter.resume() }
         evenHubPrimed = false; nativeCreated = false; nativeMode = false; imageMode = false
+        warmedUp = false; tileFP.removeAll(); lastRenderFP = 0
+        ehSession = 1; ehSeq = 0; ehMagic = 1; ehNeedsJump = false; ehAckMisses = 0
+        resetWorkoutLayout()
         lastTextContent.removeAll(); lastListRows.removeAll(); nativeShape = .none
         lastDisplayError = nil; lastDisplayUpdate = nil
         displayRefreshTask?.cancel(); displayRefreshTask = nil
         lastText = nil
         heartbeatTask?.cancel(); heartbeatTask = nil
-        scanTimeout?.cancel(); scanTimeout = nil
-        for a in arms {
-            if let p = a.peripheral { central?.cancelPeripheralConnection(p) }
-            a.frameAssembler.reset()
-            a.peripheral = nil; a.write = nil; a.notify = nil; a.ready = false
-        }
-        setStatus(.disconnected)
     }
 
     deinit {
+        retryConnection?.cancel()
         heartbeatTask?.cancel()
         for a in arms { if let p = a.peripheral { central?.cancelPeripheralConnection(p) } }
     }

@@ -8,11 +8,13 @@ struct G2FrameAssembler {
     mutating func reset() { pending.removeAll() }
 
     mutating func ingest(_ bytes: [UInt8]) -> Message? {
-        guard bytes.count >= 8, bytes[0] == 0xAA, bytes[1] == 0x21,
+        // The glasses use 0x12 for notifications. 0x21 is the request header.
+        guard bytes.count >= 8, bytes[0] == 0xAA,
+              bytes[1] == 0x12 || bytes[1] == 0x21,
               Int(bytes[3]) == bytes.count - 8 else { return nil }
         let total = Int(bytes[4]), index = Int(bytes[5])
         guard total > 0, index > 0, index <= total else { return nil }
-        let key = "\(bytes[2]):\(bytes[6]):\(bytes[7])"
+        let key = "\(bytes[1]):\(bytes[2]):\(bytes[6]):\(bytes[7])"
         if pending[key]?.total != total { pending[key] = nil }
         if pending[key] == nil {
             if pending.count >= 4 { pending.removeAll() }

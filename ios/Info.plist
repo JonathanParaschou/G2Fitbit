@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Air HUD</string>
+	<string>$(AIRHUD_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -20,8 +20,21 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER).spotify</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>dev.airhud.spotify</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Air HUD reads your Fitbit Air heart rate and displays workout stats on your Even G2 glasses.</string>
+	<key>NSHealthShareUsageDescription</key>
+	<string>Air HUD reads steps and workouts synced by Google Health to show Fitbit step counts and workout history.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Air HUD uses your iPhone GPS during outdoor workouts to calculate pace and distance.</string>
 	<key>NSMotionUsageDescription</key>

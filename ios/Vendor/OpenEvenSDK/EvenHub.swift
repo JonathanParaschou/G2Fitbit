@@ -21,6 +21,7 @@ import Foundation
 enum EvenHub {
 
     static let sid: UInt8 = 0xE0
+    static let flagResponse: UInt8 = 0x00
     static let flagRequest: UInt8 = 0x20
 
     // Cmd values (evenhub_main_msg_ctx field 1 = EvenHub_Cmd_List). proto3 omits 0.
@@ -87,6 +88,12 @@ enum EvenHub {
     }
 
     /// Cmd=3 one image-data fragment.
+    static func imageFragments(_ bitmap: [UInt8]) -> [[UInt8]] {
+        stride(from: 0, to: bitmap.count, by: 3800).map { start in
+            Array(bitmap[start..<min(start + 3800, bitmap.count)])
+        }
+    }
+
     static func imageRawData(containerId: Int, name: String, sessionId: Int, totalSize: Int,
                              fragmentIndex: Int, data: [UInt8], magic: Int) -> [UInt8] {
         let img = uintF(1, containerId) + strF(2, name) + uintF(3, sessionId) + uintF(4, totalSize)
@@ -177,13 +184,12 @@ enum EvenHub {
         return uintF(1, Cmd.rebuild) + uintF(2, magic) + msgF(7, rebuild)
     }
 
-    /// Cmd=5 in-place TEXT upgrade (flicker-free, cheapest path). Replaces from
-    /// offset 0 with `content` (full snapshot, <= ~1000 bytes).
+    /// Cmd=5 in-place TEXT upgrade with a full content replacement. Fields 3
+    /// and 4 are reserved for partial replacements.
     static func textUpgrade(containerId: Int = 1, name: String, content: String,
                             magic: Int) -> [UInt8] {
-        let bytes = Array((content.isEmpty ? "·" : content).utf8)   // length-0 would be dropped
-        let up = uintF(1, containerId) + strF(2, validName(name)) + uintF(3, 0)
-               + uintF(4, bytes.count) + bytesF(5, bytes)
+        let up = uintF(1, containerId) + strF(2, validName(name))
+               + strF(5, content.isEmpty ? "·" : content)
         return uintF(1, Cmd.updateText) + uintF(2, magic) + msgF(9, up)   // TextUpgrade=9
     }
 
@@ -237,10 +243,16 @@ enum EvenHub {
 
     /// Cmd=7 REBUILD the whole page from several text + list containers (family
     /// switch). RebuildPageContainer: ContainerTotalNum=1, ListObject=2, TextObject=3.
-    static func rebuildPage(texts: [TextProp], lists: [ListProp] = [], magic: Int) -> [UInt8] {
-        var rb = uintF(1, texts.count + lists.count)             // ContainerTotalNum
+    static func rebuildPage(texts: [TextProp], lists: [ListProp] = [], images: [ImageContainer] = [],
+                            magic: Int) -> [UInt8] {
+        var rb = uintF(1, texts.count + lists.count + images.count)
         for l in lists { rb += msgF(2, listObjFull(l)) }
         for t in texts { rb += msgF(3, textObjFull(t)) }
+        for image in images {
+            let obj = uintF(1, image.x) + uintF(2, image.y) + uintF(3, image.w) + uintF(4, image.h)
+                + uintF(5, image.id) + strF(6, validName(image.name))
+            rb += msgF(4, obj)
+        }
         return uintF(1, Cmd.rebuild) + uintF(2, magic) + msgF(7, rb)
     }
 
@@ -297,15 +309,25 @@ enum EvenHub {
         return nil
     }
 
-    struct Response { let cmd: Int; let magic: Int; let result: Int? }
+    struct Response {
+        let cmd: Int
+        let magic: Int
+        let result: Int?
+
+        // Proto3 omits the zero success enum on a received create response.
+        var acknowledgedResult: Int? { result ?? (cmd == 1 ? 0 : nil) }
+    }
     static func parseResponse(_ pb: [UInt8]) -> Response {
         guard let fields = G2Protobuf.fields(pb) else { return Response(cmd: -1, magic: -1, result: nil) }
+        let command = int(fields, 1, default: -1)
         var result: Int?
         for field in fields {
             guard let bytes = field.bytes, let sub = G2Protobuf.fields(bytes) else { continue }
-            result = sub.first { $0.number == 1 || $0.number == 8 }?.value ?? result
+            let scalar = sub.first { $0.number == 1 }?.value
+            let imageResult = sub.first { $0.number == 8 }?.value
+            result = (command == Cmd.updateImage + 1 ? imageResult ?? scalar : scalar ?? imageResult) ?? result
         }
-        return Response(cmd: int(fields, 1, default: -1), magic: int(fields, 2, default: -1), result: result)
+        return Response(cmd: command, magic: int(fields, 2, default: -1), result: result)
     }
     static func describeResponse(_ pb: [UInt8]) -> String {
         let response = parseResponse(pb)
@@ -389,11 +411,11 @@ enum EvenHub {
     }
 
     /// Draw a left-aligned text line. `yTop` is measured from the TOP of the
-    /// canvas (in pixels); the context is y-up so we convert. Monospace.
+    /// canvas (in pixels); the context is y-up so we convert.
     static func drawText(_ ctx: CGContext, _ s: String, x: CGFloat, yTop: CGFloat,
-                         size: CGFloat, canvasHeight: CGFloat) {
+                         size: CGFloat, canvasHeight: CGFloat, fontName: String = "Menlo") {
         guard !s.isEmpty else { return }
-        let font = CTFontCreateWithName("Menlo" as CFString, size, nil)
+        let font = CTFontCreateWithName(fontName as CFString, size, nil)
         let attrs: [NSAttributedString.Key: Any] = [
             .init(rawValue: kCTFontAttributeName as String): font,
             .init(rawValue: kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1),
@@ -401,6 +423,137 @@ enum EvenHub {
         let line = CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: attrs))
         ctx.textPosition = CGPoint(x: x, y: canvasHeight - yTop - size)
         CTLineDraw(line, ctx)
+    }
+
+    static let coverSize = 46
+
+    static func monochromeCover(_ image: CGImage) -> CGImage? {
+        let size = coverSize
+        let gray = CGColorSpaceCreateDeviceGray()
+        guard let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
+                                      bytesPerRow: size, space: gray,
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let scale = CGFloat(size) / CGFloat(max(image.width, image.height))
+        let width = CGFloat(image.width) * scale
+        let height = CGFloat(image.height) * scale
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: (CGFloat(size) - width) / 2, y: (CGFloat(size) - height) / 2,
+                                       width: width, height: height))
+
+        // Lift shadow detail and dither between the G2's 16 brightness levels.
+        let bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+        for y in 0..<size {
+            for x in 0..<size {
+                let index = y * size + x
+                let luma = pow(Double(pixels[index]) / 255, 0.85)
+                let threshold = (Double(bayer[(y % 4) * 4 + x % 4]) + 0.5) / 16
+                let level = Int(luma * 15 + threshold)
+                pixels[index] = UInt8(level * 17)
+            }
+        }
+        return context.makeImage()
+    }
+
+    struct TrackText: Equatable {
+        let title: String
+        let artist: String
+    }
+
+    struct MetricText {
+        let value: String
+        let label: String
+        var trend: [[CGPoint]] = []
+    }
+
+    private static func hudLine(_ text: String, fontName: String, size: CGFloat, brightness: CGFloat,
+                                width: CGFloat, truncate: Bool = false) -> CTLine {
+        func makeLine(_ text: String, size: CGFloat) -> CTLine {
+            let font = CTFontCreateWithName(fontName as CFString, size, nil)
+            let properties: [NSAttributedString.Key: Any] = [
+                .init(rawValue: kCTFontAttributeName as String): font,
+                .init(rawValue: kCTForegroundColorAttributeName as String): CGColor(gray: brightness, alpha: 1),
+            ]
+            return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: properties))
+        }
+        let line = makeLine(text, size: size)
+        let measured = CTLineGetTypographicBounds(line, nil, nil, nil)
+        guard measured > width else { return line }
+        if truncate {
+            let ellipsis = makeLine("…", size: size)
+            return CTLineCreateTruncatedLine(line, Double(width), .end, ellipsis) ?? ellipsis
+        }
+        return makeLine(text, size: size * width / measured)
+    }
+
+    static func metricsBitmap(_ metrics: [MetricText?], width: Int, height: Int, trailing: Bool) -> [UInt8] {
+        bmp4(width: width, height: height) { context in
+            let available = CGFloat(width) - 4
+            let rowHeight = CGFloat(height) / CGFloat(max(1, metrics.count))
+            for (index, metric) in metrics.enumerated() {
+                guard let metric else { continue }
+                let bottom = CGFloat(height) - CGFloat(index + 1) * rowHeight
+                let graphHeight = max(0, rowHeight - 52)
+                func draw(_ line: CTLine, at baseline: CGFloat) {
+                    let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
+                    context.textPosition = CGPoint(x: trailing ? CGFloat(width) - lineWidth - 2 : 2,
+                                                   y: bottom + graphHeight + baseline)
+                    CTLineDraw(line, context)
+                }
+                draw(hudLine(metric.value, fontName: "AvenirNext-Heavy", size: 38, brightness: 1, width: available), at: 19)
+                draw(hudLine(metric.label, fontName: "AvenirNext-DemiBold", size: 16, brightness: 0.9, width: available), at: 3)
+
+                guard graphHeight > 6, !metric.trend.isEmpty else { continue }
+                context.setLineWidth(2)
+                context.setLineCap(.round)
+                context.setLineJoin(.round)
+                context.setStrokeColor(gray: 0.9, alpha: 1)
+                context.setFillColor(gray: 1, alpha: 1)
+                for segment in metric.trend {
+                    let points = segment.map { CGPoint(x: 2 + $0.x * available,
+                                                       y: bottom + 3 + $0.y * (graphHeight - 6)) }
+                    if points.count > 1 {
+                        context.addLines(between: points)
+                        context.strokePath()
+                    }
+                    if let last = points.last {
+                        context.fillEllipse(in: CGRect(x: last.x - 1.5, y: last.y - 1.5, width: 3, height: 3))
+                    }
+                }
+            }
+        }
+    }
+
+    static func musicBitmap(_ track: TrackText?, cover: CGImage?, width: Int, height: Int) -> [UInt8] {
+        bmp4(width: width, height: height) { context in
+            guard let track else { return }
+            let coverWidth = cover == nil ? 0 : CGFloat(coverSize + 10)
+            let available = CGFloat(width) - coverWidth - 8
+            let title = hudLine(track.title, fontName: "AvenirNext-Heavy", size: 23,
+                                brightness: 1, width: available, truncate: true)
+            let artist = hudLine(track.artist, fontName: "AvenirNext-DemiBold", size: 17,
+                                 brightness: 0.85, width: available, truncate: true)
+            let textWidth = max(CTLineGetTypographicBounds(title, nil, nil, nil),
+                                CTLineGetTypographicBounds(artist, nil, nil, nil))
+            let groupLeft = (CGFloat(width) - coverWidth - textWidth) / 2
+            let middle = CGFloat(height) / 2
+            if let cover {
+                let size = CGFloat(coverSize)
+                let rect = CGRect(x: groupLeft.rounded(), y: ((CGFloat(height) - size) / 2).rounded(),
+                                  width: size, height: size)
+                context.saveGState()
+                context.addPath(CGPath(roundedRect: rect, cornerWidth: 4, cornerHeight: 4, transform: nil))
+                context.clip()
+                context.draw(cover, in: rect)
+                context.restoreGState()
+            }
+            context.textPosition = CGPoint(x: groupLeft + coverWidth, y: middle + (track.artist.isEmpty ? -7 : 4))
+            CTLineDraw(title, context)
+            context.textPosition = CGPoint(x: groupLeft + coverWidth, y: middle - 16)
+            CTLineDraw(artist, context)
+        }
     }
     #endif
 }
